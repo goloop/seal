@@ -71,9 +71,10 @@ type Ring struct {
 //
 // The first entry seals; all of them open. An id is 1 to 32 characters of
 // [a-z0-9-] that starts with a letter or digit. A key is 32 bytes in base64,
-// standard or URL alphabet, with or without padding. Spaces around entries
-// and empty entries are ignored. A repeated id, or the same key under two
-// ids, is an error.
+// standard or URL alphabet, with or without padding. Spaces, tabs and line
+// breaks around entries, such as the newline that ends a secret file, and
+// empty entries are ignored. A repeated id, or the same key under two ids,
+// is an error.
 //
 // Errors name the entry by position and never include key material.
 func Parse(spec string) (*Ring, error) {
@@ -82,7 +83,7 @@ func Parse(spec string) (*Ring, error) {
 	n := 0
 	for entry := range strings.SplitSeq(spec, ",") {
 		n++
-		entry = strings.Trim(entry, " \t")
+		entry = strings.Trim(entry, " \t\r\n")
 		if entry == "" {
 			continue
 		}
@@ -139,19 +140,43 @@ func KeyID(sealed string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Validate whole base64 quanta in bounded space. Rotation scans only
-	// need the id, even when the value fills a database column.
-	const chunk = 1024
-	var scratch [chunk / 4 * 3]byte
-	for len(encoded) > 0 {
-		n := min(chunk, len(encoded))
-		if _, err := body.Decode(scratch[:], []byte(encoded[:n])); err != nil {
+	// Rotation scans only need the id, even when the value fills a database
+	// column, so the body is checked against the alphabet without decoding
+	// it. Only the final partial quantum carries bits a strict decoder
+	// refuses, and that one is decoded.
+	var foreign byte
+	rest := encoded
+	for len(rest) >= 8 {
+		foreign |= alphabet[rest[0]] | alphabet[rest[1]] | alphabet[rest[2]] | alphabet[rest[3]] |
+			alphabet[rest[4]] | alphabet[rest[5]] | alphabet[rest[6]] | alphabet[rest[7]]
+		rest = rest[8:]
+	}
+	for i := 0; i < len(rest); i++ {
+		foreign |= alphabet[rest[i]]
+	}
+	if foreign != 0 {
+		return "", ErrOpen
+	}
+	if tail := len(encoded) % 4; tail != 0 {
+		var scratch [2]byte
+		if _, err := body.Decode(scratch[:], []byte(encoded[len(encoded)-tail:])); err != nil {
 			return "", ErrOpen
 		}
-		encoded = encoded[n:]
 	}
 	return strings.Clone(id), nil
 }
+
+// alphabet holds zero for the characters of unpadded base64url and one for
+// every other byte.
+var alphabet = func() (t [256]byte) {
+	for i := range t {
+		t[i] = 1
+	}
+	for _, c := range []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") {
+		t[c] = 0
+	}
+	return t
+}()
 
 // ActiveKeyID returns the id of the key that seals.
 func (r *Ring) ActiveKeyID() string { return r.active }
@@ -190,11 +215,22 @@ func (r *Ring) Seal(context, plaintext []byte) (string, error) {
 		return "", fmt.Errorf("%w: the ring holds no key; build it with Parse", ErrKey)
 	}
 	out := aead.Seal(nil, nil, plaintext, additional(r.active, context))
-	buf := make([]byte, 0, len(prefix)+len(r.active)+1+body.EncodedLen(len(out)))
-	buf = append(buf, prefix...)
-	buf = append(buf, r.active...)
-	buf = append(buf, ':')
-	return string(body.AppendEncode(buf, out)), nil
+	// Encoding in whole quanta through a small scratch buffer builds the
+	// string in place, without a second copy of the value.
+	var b strings.Builder
+	b.Grow(len(prefix) + len(r.active) + 1 + body.EncodedLen(len(out)))
+	b.WriteString(prefix)
+	b.WriteString(r.active)
+	b.WriteByte(':')
+	const quanta = 768
+	var scratch [quanta / 3 * 4]byte
+	for len(out) > 0 {
+		n := min(quanta, len(out))
+		body.Encode(scratch[:], out[:n])
+		b.Write(scratch[:body.EncodedLen(n)])
+		out = out[n:]
+	}
+	return b.String(), nil
 }
 
 // Open decrypts a value sealed for context by any key of the ring. Every
@@ -251,7 +287,7 @@ func split(sealed string) (string, string, error) {
 	}
 	id, encoded, ok := strings.Cut(sealed[len(prefix):], ":")
 	if !ok || !validID(id) || len(encoded) < body.EncodedLen(overhead) ||
-		len(encoded) > maxBody || strings.ContainsAny(encoded, "\r\n") {
+		len(encoded) > maxBody || strings.IndexByte(encoded, '\n') >= 0 || strings.IndexByte(encoded, '\r') >= 0 {
 		return "", "", ErrOpen
 	}
 	return id, encoded, nil

@@ -107,6 +107,6 @@ It is not a secret store and not a file encryption tool.
 
 MIT - see [LICENSE](LICENSE).
 
-## Release v1.0.0
+## Release v1.0.1
 
-First release.
+Accepts a key specification that ends with a line break and checks sealed values faster.

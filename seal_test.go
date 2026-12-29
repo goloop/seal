@@ -309,6 +309,15 @@ func FuzzOpen(f *testing.F) {
 		}
 		id, idErr := KeyID(sealed)
 		need, resealErr := r.NeedsReseal(sealed)
+		// KeyID checks the body without decoding it and must agree with
+		// the strict decoder Open uses.
+		if _, encoded, splitErr := split(sealed); splitErr == nil {
+			if _, decodeErr := body.DecodeString(encoded); (decodeErr == nil) != (idErr == nil) {
+				t.Fatalf("KeyID and the decoder disagree: %v, %v", idErr, decodeErr)
+			}
+		} else if idErr == nil {
+			t.Fatal("KeyID accepted a value with a bad header")
+		}
 		switch {
 		case idErr != nil:
 			if !errors.Is(resealErr, ErrOpen) || err == nil {
@@ -464,5 +473,68 @@ func TestOversizedKeyAllocs(t *testing.T) {
 	allocs := testing.AllocsPerRun(10, func() { decodeKey(long) })
 	if allocs != 0 {
 		t.Fatalf("oversized key decoding allocated %.0f times", allocs)
+	}
+}
+
+func TestParseLineBreaks(t *testing.T) {
+	std := base64.StdEncoding.EncodeToString(seq(32, 7))
+	other := base64.StdEncoding.EncodeToString(seq(32, 9))
+	// A secret file usually ends with a newline, and a list may be kept one
+	// entry per line.
+	for _, s := range []string{"k1:" + std + "\n", "k1:" + std + "\r\n", "\n k1:" + std + ",\n\tk2:" + other + "\n", "k1:" + std + ",\n"} {
+		if _, err := Parse(s); err != nil {
+			t.Errorf("Parse(%q) = %v", s, err)
+		}
+	}
+	for _, s := range []string{"k1:\n" + std, "k1\n:" + std, "k1:" + std[:10] + "\r\n" + std[10:]} {
+		if _, err := Parse(s); !errors.Is(err, ErrKey) {
+			t.Errorf("Parse(%q) = %v", s, err)
+		}
+	}
+}
+
+func TestSealSizes(t *testing.T) {
+	r := ring(t, spec("k1", seq(32, 0)))
+	ctx := []byte("users.note")
+	for _, n := range []int{0, 1, 2, 3, 739, 740, 741, 767, 768, 769, 1535, 1536, 1537, 5000, MaxPlaintext} {
+		plain := seq(n, 3)
+		sealed, err := r.Seal(ctx, plain)
+		if err != nil {
+			t.Fatal(n, err)
+		}
+		if want := len(prefix) + 3 + body.EncodedLen(n+overhead); len(sealed) != want {
+			t.Fatalf("size %d: sealed length %d, want %d", n, len(sealed), want)
+		}
+		raw, err := body.DecodeString(sealed[len(prefix)+3:])
+		if err != nil || len(raw) != n+overhead {
+			t.Fatalf("size %d: body does not decode: %v", n, err)
+		}
+		got, err := r.Open(ctx, sealed)
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("size %d: %v", n, err)
+		}
+		if id, err := KeyID(sealed); err != nil || id != "k1" {
+			t.Fatalf("size %d: KeyID = %q, %v", n, id, err)
+		}
+	}
+}
+
+func TestKeyIDBody(t *testing.T) {
+	r := ring(t, spec("k1", seq(32, 0)))
+	for _, n := range []int{0, 1, 2, 7, 8, 9, 100} {
+		sealed, _ := r.Seal([]byte("note"), seq(n, 1))
+		start := len(prefix) + 3
+		for _, at := range []int{start, start + 7, start + 8, len(sealed) - 9, len(sealed) - 2, len(sealed) - 1} {
+			for _, c := range []byte{'+', '/', '=', ' ', '\n', '\r', 0, 0x80, '.'} {
+				bad := []byte(sealed)
+				bad[at] = c
+				if _, err := KeyID(string(bad)); !errors.Is(err, ErrOpen) {
+					t.Fatalf("size %d: byte %q at %d accepted", n, c, at)
+				}
+				if _, err := r.Open([]byte("note"), string(bad)); !errors.Is(err, ErrOpen) {
+					t.Fatalf("size %d: Open accepted byte %q at %d", n, c, at)
+				}
+			}
+		}
 	}
 }

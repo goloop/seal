@@ -41,7 +41,9 @@ k2:ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=,k1:AAECAwQFBgcICQoLDA0ODxAREhMUF
 - An id is 1 to 32 characters of `[a-z0-9-]` and starts with a letter or digit.
 - A key is exactly 32 bytes in base64: standard or URL alphabet, with or
   without padding. Line breaks and non-zero trailing bits are refused.
-- Spaces and tabs around an entry and empty entries are ignored.
+- Spaces, tabs and line breaks around an entry and empty entries are ignored,
+  so a secret file that ends with a newline, or lists one entry per line,
+  parses as it is. A line break inside an id or a key is an error.
 - A repeated id, or the same key bytes under two ids, is an error.
 
 `Parse` fails with `ErrKey` and never puts key material in the message; it
